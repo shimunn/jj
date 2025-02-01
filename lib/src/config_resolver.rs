@@ -38,7 +38,7 @@ const SCOPE_CONDITION_KEY: &str = "--when";
 const SCOPE_TABLE_KEY: &str = "--scope";
 
 /// Parameters to enable scoped config tables conditionally.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ConfigResolutionContext<'a> {
     /// Home directory. `~` will be substituted with this path.
     pub home_dir: Option<&'a Path>,
@@ -47,6 +47,8 @@ pub struct ConfigResolutionContext<'a> {
     /// Space-separated subcommand. `jj file show ...` should result in `"file
     /// show"`.
     pub command: Option<&'a str>,
+    /// Remote urls for this repo
+    pub remotes: &'a [&'a str],
 }
 
 /// Conditions to enable the parent table.
@@ -66,6 +68,8 @@ struct ScopeCondition {
     /// - `--when.commands = ["foo bar"]` -> matches "foo bar", "foo bar baz",
     ///   NOT "foo"
     pub commands: Option<Vec<String>>,
+    // TODO: use glob-match crate or similar
+    pub remotes: Option<Vec<String>>,
     // TODO: maybe add "workspaces"?
 }
 
@@ -91,9 +95,20 @@ impl ScopeCondition {
         Ok(self)
     }
 
-    fn matches(&self, context: &ConfigResolutionContext) -> bool {
+    fn matches_repo_path(&self, context: &ConfigResolutionContext) -> bool {
         matches_path_prefix(self.repositories.as_deref(), context.repo_path)
             && matches_command(self.commands.as_deref(), context.command)
+    }
+
+    fn matches_remote_prefix(&self, context: &ConfigResolutionContext) -> bool {
+        if let Some(ref remotes) = self.remotes {
+            context
+                .remotes
+                .iter()
+                .any(|remote| remotes.iter().any(|prefix| remote.starts_with(prefix)))
+        } else {
+            true
+        }
     }
 }
 
@@ -146,7 +161,13 @@ pub fn resolve(
 
         let layer_mut = Arc::make_mut(&mut source_layer);
         let condition = pop_scope_condition(layer_mut, context)?;
-        if !condition.matches(context) {
+        if ![
+            condition.matches_repo_path(context),
+            condition.matches_remote_prefix(context),
+        ]
+        .into_iter()
+        .all(|cond| cond)
+        {
             continue;
         }
         let tables = pop_scope_tables(layer_mut)?;
@@ -424,90 +445,73 @@ mod tests {
     fn test_condition_default() {
         let condition = ScopeCondition::default();
 
+        let context = ConfigResolutionContext::default();
+        assert!(condition.matches_repo_path(&context));
         let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
-            command: None,
-        };
-        assert!(condition.matches(&context));
-        let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new("/foo")),
-            command: None,
+            ..Default::default()
         };
-        assert!(condition.matches(&context));
+        assert!(condition.matches_repo_path(&context));
     }
 
     #[test]
     fn test_condition_repo_path() {
         let condition = ScopeCondition {
             repositories: Some(["/foo", "/bar"].map(PathBuf::from).into()),
-            commands: None,
+            ..Default::default()
         };
 
+        let context = ConfigResolutionContext::default();
+        assert!(!condition.matches_repo_path(&context));
         let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
-            command: None,
-        };
-        assert!(!condition.matches(&context));
-        let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new("/foo")),
-            command: None,
+            ..Default::default()
         };
-        assert!(condition.matches(&context));
+        assert!(condition.matches_repo_path(&context));
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new("/fooo")),
-            command: None,
+            ..Default::default()
         };
-        assert!(!condition.matches(&context));
+        assert!(!condition.matches_repo_path(&context));
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new("/foo/baz")),
-            command: None,
+            ..Default::default()
         };
-        assert!(condition.matches(&context));
+        assert!(condition.matches_repo_path(&context));
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new("/bar")),
-            command: None,
+            ..Default::default()
         };
-        assert!(condition.matches(&context));
+        assert!(condition.matches_repo_path(&context));
     }
 
     #[test]
     fn test_condition_repo_path_windows() {
         let condition = ScopeCondition {
             repositories: Some(["c:/foo", r"d:\bar/baz"].map(PathBuf::from).into()),
-            commands: None,
+            ..Default::default()
         };
 
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new(r"c:\foo")),
-            command: None,
+            ..Default::default()
         };
-        assert_eq!(condition.matches(&context), cfg!(windows));
+        assert_eq!(condition.matches_repo_path(&context), cfg!(windows));
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new(r"c:\foo\baz")),
-            command: None,
+            ..Default::default()
         };
-        assert_eq!(condition.matches(&context), cfg!(windows));
+        assert_eq!(condition.matches_repo_path(&context), cfg!(windows));
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new(r"d:\foo")),
-            command: None,
+            ..Default::default()
         };
-        assert!(!condition.matches(&context));
+        assert!(!condition.matches_repo_path(&context));
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: Some(Path::new(r"d:/bar\baz")),
-            command: None,
+            ..Default::default()
         };
-        assert_eq!(condition.matches(&context), cfg!(windows));
+        assert_eq!(condition.matches_repo_path(&context), cfg!(windows));
     }
 
     fn new_user_layer(text: &str) -> ConfigLayer {
@@ -521,9 +525,8 @@ mod tests {
         source_config.add_layer(ConfigLayer::empty(ConfigSource::User));
 
         let context = ConfigResolutionContext {
-            home_dir: None,
             repo_path: None,
-            command: None,
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -557,11 +560,7 @@ mod tests {
             a = 'a #1.0'
         "}));
 
-        let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
-            command: None,
-        };
+        let context = ConfigResolutionContext::default();
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 7);
         insta::assert_snapshot!(resolved_config.layers()[0].data, @"a = 'a #0'");
@@ -598,8 +597,7 @@ mod tests {
 
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
-            repo_path: None,
-            command: None,
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -608,7 +606,7 @@ mod tests {
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo/.jj/repo")),
-            command: None,
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 3);
@@ -619,7 +617,7 @@ mod tests {
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/bar/.jj/repo")),
-            command: None,
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -629,7 +627,7 @@ mod tests {
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/home/dir/baz/.jj/repo")),
-            command: None,
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -656,19 +654,14 @@ mod tests {
             a = 'a #0.4 none'
         "}));
 
-        let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
-            command: None,
-        };
+        let context = ConfigResolutionContext::default();
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
         insta::assert_snapshot!(resolved_config.layers()[0].data, @r"a = 'a #0'");
 
         let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
             command: Some("foo"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 3);
@@ -677,9 +670,8 @@ mod tests {
         insta::assert_snapshot!(resolved_config.layers()[2].data, @r"a = 'a #0.2 foo|bar'");
 
         let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
             command: Some("bar"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -687,9 +679,8 @@ mod tests {
         insta::assert_snapshot!(resolved_config.layers()[1].data, @r"a = 'a #0.2 foo|bar'");
 
         let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
             command: Some("foo baz"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 4);
@@ -700,9 +691,8 @@ mod tests {
 
         // "fooqux" shares "foo" prefix, but should *not* match
         let context = ConfigResolutionContext {
-            home_dir: None,
-            repo_path: None,
             command: Some("fooqux"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -722,8 +712,7 @@ mod tests {
 
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
-            repo_path: None,
-            command: None,
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -734,6 +723,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo")),
             command: Some("other"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -744,6 +734,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/qux")),
             command: Some("ABC"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -754,6 +745,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/bar")),
             command: Some("DEF"),
+            ..Default::default()
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -771,7 +763,7 @@ mod tests {
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo/.jj/repo")),
-            command: None,
+            ..Default::default()
         };
         assert_matches!(
             resolve(&new_config("--when.repositories = 0"), &context),
@@ -789,7 +781,7 @@ mod tests {
         let context = ConfigResolutionContext {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo/.jj/repo")),
-            command: None,
+            ..Default::default()
         };
         assert_matches!(
             resolve(&new_config("[--scope]"), &context),

@@ -32,6 +32,7 @@ use jj_lib::config::ConfigResolutionContext;
 use jj_lib::config::ConfigSource;
 use jj_lib::config::ConfigValue;
 use jj_lib::config::StackedConfig;
+use jj_lib::git;
 use regex::Captures;
 use regex::Regex;
 use thiserror::Error;
@@ -405,6 +406,7 @@ impl ConfigEnv {
             home_dir: self.home_dir.as_deref(),
             repo_path: self.repo_path.as_deref(),
             command: self.command.as_deref(),
+            ..Default::default()
         };
         jj_lib::config::resolve(config.as_ref(), &context)
     }
