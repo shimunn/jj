@@ -45,6 +45,8 @@ pub struct ConfigResolutionContext<'a> {
     pub home_dir: Option<&'a Path>,
     /// Repository path, which is usually `<workspace_root>/.jj/repo`.
     pub repo_path: Option<&'a Path>,
+    /// Remote urls for the current repo
+    pub remotes: Vec<String>,
     /// Space-separated subcommand. `jj file show ...` should result in `"file
     /// show"`.
     pub command: Option<&'a str>,
@@ -66,6 +68,7 @@ struct ScopeCondition {
     /// - `--when.commands = ["foo"]` -> matches "foo", "foo bar", "foo bar baz"
     /// - `--when.commands = ["foo bar"]` -> matches "foo bar", "foo bar baz",
     ///   NOT "foo"
+    pub remotes: Option<Vec<String>>,
     pub commands: Option<Vec<String>>,
     /// Platforms to match. The values are defined by `std::env::consts::FAMILY`
     /// and `std::env::consts::OS`.
@@ -98,7 +101,7 @@ impl ScopeCondition {
     fn matches(&self, context: &ConfigResolutionContext) -> bool {
         matches_path_prefix(self.repositories.as_deref(), context.repo_path)
             && matches_platform(self.platforms.as_deref())
-            && matches_command(self.commands.as_deref(), context.command)
+            && matches_command(self.commands.as_deref(), context.command) && matches_remotes(self.remotes.as_deref(), &context.remotes)
     }
 }
 
@@ -138,6 +141,10 @@ fn matches_command(candidates: Option<&[String]>, actual: Option<&str>) -> bool 
         (Some(_), None) => false,
         (None, _) => true,
     }
+}
+
+fn matches_remotes(candidates: Option<&[String]>, remotes: &[String]) -> bool {
+    candidates.unwrap_or_default().iter().any(|candiate|  remotes.iter().any(|remote| remote.starts_with(candiate)))
 }
 
 /// Evaluates condition for each layer and scope, flattens scoped tables.
@@ -441,12 +448,14 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         assert!(condition.matches(&context));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new("/foo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert!(condition.matches(&context));
     }
@@ -457,36 +466,42 @@ mod tests {
             repositories: Some(["/foo", "/bar"].map(PathBuf::from).into()),
             commands: None,
             platforms: None,
+            remotes: None,
         };
 
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         assert!(!condition.matches(&context));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new("/foo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert!(condition.matches(&context));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new("/fooo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert!(!condition.matches(&context));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new("/foo/baz")),
             command: None,
+            remotes: Vec::new(),
         };
         assert!(condition.matches(&context));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new("/bar")),
             command: None,
+            remotes: Vec::new(),
         };
         assert!(condition.matches(&context));
     }
@@ -497,30 +512,35 @@ mod tests {
             repositories: Some(["c:/foo", r"d:\bar/baz"].map(PathBuf::from).into()),
             commands: None,
             platforms: None,
+            remotes: None,
         };
 
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new(r"c:\foo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert_eq!(condition.matches(&context), cfg!(windows));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new(r"c:\foo\baz")),
             command: None,
+            remotes: Vec::new(),
         };
         assert_eq!(condition.matches(&context), cfg!(windows));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new(r"d:\foo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert!(!condition.matches(&context));
         let context = ConfigResolutionContext {
             home_dir: None,
             repo_path: Some(Path::new(r"d:/bar\baz")),
             command: None,
+            remotes: Vec::new(),
         };
         assert_eq!(condition.matches(&context), cfg!(windows));
     }
@@ -539,6 +559,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -576,6 +597,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 7);
@@ -615,6 +637,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -624,6 +647,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo/.jj/repo")),
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 3);
@@ -635,6 +659,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/bar/.jj/repo")),
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -645,6 +670,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/home/dir/baz/.jj/repo")),
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -675,6 +701,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -684,6 +711,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: Some("foo"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 3);
@@ -695,6 +723,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: Some("bar"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -705,6 +734,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: Some("foo baz"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 4);
@@ -718,6 +748,7 @@ mod tests {
             home_dir: None,
             repo_path: None,
             command: Some("fooqux"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -748,6 +779,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         insta::assert_snapshot!(resolved_config.layers()[0].data, @r#"
@@ -785,6 +817,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: None,
             command: None,
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -795,6 +828,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo")),
             command: Some("other"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -805,6 +839,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/qux")),
             command: Some("ABC"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 1);
@@ -815,6 +850,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/bar")),
             command: Some("DEF"),
+            remotes: Vec::new(),
         };
         let resolved_config = resolve(&source_config, &context).unwrap();
         assert_eq!(resolved_config.layers().len(), 2);
@@ -833,6 +869,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo/.jj/repo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert_matches!(
             resolve(&new_config("--when.repositories = 0"), &context),
@@ -851,6 +888,7 @@ mod tests {
             home_dir: Some(Path::new("/home/dir")),
             repo_path: Some(Path::new("/foo/.jj/repo")),
             command: None,
+            remotes: Vec::new(),
         };
         assert_matches!(
             resolve(&new_config("[--scope]"), &context),
